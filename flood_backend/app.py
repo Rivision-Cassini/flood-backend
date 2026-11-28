@@ -18,7 +18,7 @@ from typing import Literal
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .config import load_config
@@ -72,6 +72,11 @@ class Roughness(Strict):
     channel: float | None = Field(None, gt=0, lt=1)
 
 
+class Polygons(Strict):
+    thresholds_m: list[float] = Field(default_factory=lambda: [0.1], min_length=1, max_length=5)
+    every_step: bool = False
+
+
 class Settings(Strict):
     duration_h: float | None = Field(None, gt=0)
     output_every_min: float | None = Field(None, ge=1, le=240)
@@ -84,6 +89,7 @@ class SimulationRequest(Strict):
     roughness: Roughness | None = None
     modifications: list[Modification] = Field(default_factory=list, max_length=50)
     simulation: Settings | None = None
+    polygons: Polygons | None = None                  # flood extent polygons: depth thresholds, per time step
 
 
 def _region(rid):
@@ -110,7 +116,8 @@ def build_scenario(req: SimulationRequest):
     sim["backend"] = CONFIG.backend
     mods = [m.model_dump(exclude_none=True) for m in req.modifications]
     d = dict(version=1, name=req.name or f"{r.name}", terrain=r.terrain_abs(), roughness=rough, inflow=inflow,
-             modifications=mods, simulation=sim, output={})
+             modifications=mods, simulation=sim,
+             output=dict(polygons=req.polygons.model_dump()) if req.polygons else {})
     from flood_modeling.scenario import validate
     try:
         validate(d)
@@ -178,6 +185,9 @@ def simulation(job_id: str):
     if j.status == "done":
         d["max_depth_url"] = f"{base}/max_depth.png"
         d["result_json_url"] = f"{base}/ui/result.json"
+        d["extent_url"] = f"{base}/ui/flood_extent.geojson"
+        if (JOBS.folder(job_id) / "ui" / "flood_extent_steps.geojson").exists():
+            d["extent_steps_url"] = f"{base}/ui/flood_extent_steps.geojson"
     return d
 
 
@@ -203,10 +213,7 @@ def _emulator(rid):
         import rasterio
         from rasterio.transform import Affine
         from .render import Overlay
-        try:
-            from flood_emulator.emulator import FloodEmulator
-        except ImportError:                                         # older layout of flood_modeling
-            from flood_modeling.emulator import FloodEmulator
+        from flood_emulator.emulator import FloodEmulator
         em = FloodEmulator.load(r.path(r.emulator["model"]))
         c = int(r.emulator.get("coarsen", 1))
         with rasterio.open(r.path(r.emulator["grid"])) as s:
@@ -243,7 +250,21 @@ def emulator(rid: str, request: Request):
                 flooded_km2=round(float(np.nansum(depth > 0.1) * dx * dx / 1e6), 3),
                 max_depth_m=round(float(np.nanmax(depth)), 2), max_sigma_m=round(float(unc["max_sigma"]), 3),
                 bounds=ov.bounds, image_url=f"/api/emulator/{rid}/map.png?{query}",
+                extent_url=f"/api/emulator/{rid}/extent.geojson?{query}",
                 probability_url=f"/api/emulator/{rid}/map.png?{query}&layer=p_wet")
+
+
+@app.get("/api/emulator/{rid}/extent.geojson")
+def emulator_extent(rid: str, request: Request, thresholds: str = "0.1"):
+    """Flood extent of the emulator map as GeoJSON polygons (WGS84), one zone per threshold, e.g. thresholds=0.1,0.5."""
+    from flood_modeling.extent import extent_geojson
+    try:
+        ts = [float(t) for t in thresholds.split(",") if t.strip()][:5]
+    except ValueError:
+        raise HTTPException(422, "thresholds must be numbers separated by commas")
+    em, ov, params, depth, unc = _predict(rid, request)
+    fc = extent_geojson(depth, ov.src[0], ov.src[1], thresholds=ts or [0.1], properties=dict(region=rid, **params))
+    return JSONResponse(fc, media_type="application/geo+json")
 
 
 @app.get("/api/emulator/{rid}/map.png")

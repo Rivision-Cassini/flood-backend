@@ -52,6 +52,7 @@ endpoints return 404 for it.
 | GET | `/api/simulations/{id}/files/{path}` | result files: `frame_0000.png` …, `max_depth.png`, `ui/` (GeoTIFFs, `result.json`) |
 | GET | `/api/emulator/{region}?q_peak=…&width_h=…` | instant map: flooded area, max depth, uncertainty, `in_domain`, image URLs |
 | GET | `/api/emulator/{region}/map.png?…&layer=depth\|p_wet\|sigma` | the emulator map as PNG |
+| GET | `/api/emulator/{region}/extent.geojson?…&thresholds=0.1,0.5` | flood extent of the emulator map as GeoJSON polygons |
 
 Interactive documentation (OpenAPI): `http://localhost:8000/docs`.
 
@@ -66,7 +67,8 @@ POST /api/simulations
   "roughness": {"scale": 1.0},
   "modifications": [{"type": "raise", "dz_m": 1.0, "label": "mobile wall",
                      "polygon": [[7.0950, 50.5420], [7.0965, 50.5420], [7.0965, 50.5415]]}],
-  "simulation": {"duration_h": 20, "output_every_min": 15}
+  "simulation": {"duration_h": 20, "output_every_min": 15},
+  "polygons": {"thresholds_m": [0.1, 0.5], "every_step": false}
 }
 ```
 
@@ -85,9 +87,13 @@ inline `series`; roughness is a `scale` on the region's roughness and optionally
   "summary": {"flooded_km2": 11.04, "max_depth_m": 14.57, "mass_error": -7.1e-08, "runtime_s": 290.5, "backend": "gpu (mlx)"},
   "bounds": [[50.4949, 6.9549], [50.5778, 7.2616]],
   "frames": [{"t_min": 0.0, "image": "frame_0000.png", "url": "/api/simulations/<id>/files/frame_0000.png"}, ...],
-  "max_depth_url": "...", "result_json_url": "..."
+  "max_depth_url": "...", "result_json_url": "...",
+  "extent_url": "/api/simulations/<id>/files/ui/flood_extent.geojson"
 }
 ```
+
+`extent_url` is the flooded area as GeoJSON polygons in WGS84 (one zone per threshold in `polygons.thresholds_m`,
+default 0.1 m), e.g. for closed areas on the map or as obstacles for routing: `L.geoJSON(data).addTo(map)`.
 
 `bounds` is `[[south, west], [north, east]]` in WGS84, ready for `L.imageOverlay(url, bounds)` in Leaflet
 or an image source in MapLibre (corner coordinates). The PNGs are transparent where the ground is dry.

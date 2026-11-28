@@ -27,6 +27,7 @@ class Job:
     summary: dict | None = None
     frames: list = field(default_factory=list)       # [{"t_min": .., "image": "frame_0000.png"}]
     bounds: list | None = None                       # [[S, W], [N, E]]
+    extent: str | None = None                        # flood extent polygons (GeoJSON, WGS84)
 
     def public(self):
         d = asdict(self)
@@ -90,6 +91,7 @@ class JobManager:
                 frames.append(dict(t_min=round(t / 60, 1), image=name))
             ov.png(res.max_depth, path=out / "max_depth.png")
             job.frames, job.summary = frames, res.summary()
+            job.extent = "ui/flood_extent.geojson"
             job.status = "done"
         except Exception as e:  # report the error to the client, keep the server running
             job.status, job.error = "failed", f"{type(e).__name__}: {e}"

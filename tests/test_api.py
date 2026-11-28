@@ -24,6 +24,8 @@ def test_emulator_json_and_png():
     assert r["in_domain"] and r["flooded_km2"] > 0 and r["max_depth_m"] > 0
     png = client.get(r["image_url"])
     assert png.status_code == 200 and png.headers["content-type"] == "image/png" and png.content[:4] == b"\x89PNG"
+    ext = client.get(r["extent_url"] + "&thresholds=0.1,0.5").json()
+    assert ext["type"] == "FeatureCollection" and {f["properties"]["min_depth_m"] for f in ext["features"]} == {0.1, 0.5}
     out = client.get("/api/emulator/floodplain_test?q_peak=5000&width_h=1.5&n_floodplain=0.04").json()
     assert not out["in_domain"]
 
@@ -46,7 +48,8 @@ def test_simulation_job():
         "inflow": {"hydrograph": {"q_peak_m3s": 600, "q_base_m3s": 60, "t_peak_h": 1.0, "width_h": 0.5}},
         "modifications": [{"type": "raise", "dz_m": 1.0, "crs": "EPSG:25832", "label": "wall",
                            "polygon": [[362800, 5598300], [363600, 5598300], [363600, 5598000], [362800, 5598000]]}],
-        "simulation": {"duration_h": 2, "output_every_min": 30}})
+        "simulation": {"duration_h": 2, "output_every_min": 30},
+        "polygons": {"thresholds_m": [0.1, 0.5], "every_step": True}})
     assert r.status_code == 202, r.text
     jid = r.json()["id"]
     for _ in range(300):
@@ -57,6 +60,10 @@ def test_simulation_job():
     assert job["status"] == "done", job.get("error")
     assert job["summary"]["flooded_km2"] > 0 and len(job["frames"]) == 5
     assert client.get(job["frames"][-1]["url"]).content[:4] == b"\x89PNG"
+    ext = client.get(job["extent_url"]).json()
+    assert ext["features"] and ext["features"][0]["geometry"]["type"] == "Polygon"
+    steps = client.get(job["extent_steps_url"]).json()
+    assert {f["properties"]["t_min"] for f in steps["features"]} >= {30.0, 120.0}
     meta = client.get(job["result_json_url"]).json()
     assert meta["scenario"]["setup"]["modifications"][0]["label"] == "wall"
 
