@@ -8,7 +8,7 @@ Endpoints (all JSON unless noted):
                                           map (scenario parameters only, no file paths)
   GET  /api/simulations/{id}              status, summary, PNG frames + bounds for the map
   GET  /api/simulations/{id}/files/...    result files (PNG frames, UI GeoTIFFs, result.json)
-  POST /api/simulation                    map frontend: simulate the visible map section, wait, answer with the
+  POST /api/simulation (= /api/viewport)  map frontend: simulate the visible map section, wait, answer with the
                                           flood extent as GeoJSON (default inflow, same request = cached answer)
   GET  /api/hazards                       danger zones for routing: deep water (>= 0.5 m) of the latest simulation
   GET  /api/emulator/{region}?q_peak=..   instant map from the trained emulator (stats + image URL)
@@ -268,6 +268,8 @@ def simulation(job_id: str):
         d["max_depth_url"] = f"{base}/max_depth.png"
         d["result_json_url"] = f"{base}/ui/result.json"
         d["extent_url"] = f"{base}/ui/flood_extent.geojson"
+        if j.roads:
+            d["roads_url"] = f"{base}/{j.roads}"
         if (JOBS.folder(job_id) / "ui" / "flood_extent_steps.geojson").exists():
             d["extent_steps_url"] = f"{base}/ui/flood_extent_steps.geojson"
     return d
@@ -328,6 +330,7 @@ def _zone(fc, min_depth_m):
 
 
 @app.post("/api/simulation")
+@app.post("/api/viewport")                                    # the frontend's name for the same call
 async def simulate_view(view: ViewRequest):
     """Simulate the visible map section and answer with the flooded area (>= 0.1 m) as GeoJSON polygons (WGS84).
 
@@ -363,7 +366,9 @@ async def simulate_view(view: ViewRequest):
         raise HTTPException(422, f"simulation failed: {job.error}")
     fc = _zone(json.loads((JOBS.folder(job.id) / job.extent).read_text()), 0.0)
     fc["simulation"] = dict(id=job.id, url=f"/api/simulations/{job.id}", bbox=bbox, requested_bbox=view.bbox,
-                            cached=cached, inflow=inflow, summary=job.summary, hazards_url=f"/api/hazards?job={job.id}")
+                            cached=cached, inflow=inflow, summary=job.summary, hazards_url=f"/api/hazards?job={job.id}",
+                            roads_url=f"/api/roads?job={job.id}" if job.roads else None, roads_summary=job.roads_summary,
+                            roads_error=job.roads_error)
     return JSONResponse(fc, media_type="application/geo+json")
 
 
@@ -378,6 +383,26 @@ def hazards(job: str | None = None, min_depth_m: float = 0.5):
     if j is not None and j.extent and (JOBS.folder(j.id) / j.extent).is_file():
         fc = _zone(json.loads((JOBS.folder(j.id) / j.extent).read_text()), min_depth_m)
         fc["simulation"] = dict(id=j.id, url=f"/api/simulations/{j.id}", min_depth_m=min_depth_m)
+    return JSONResponse(fc, media_type="application/geo+json")
+
+
+@app.get("/api/roads")
+def roads(job: str | None = None, impassable_only: bool = False):
+    """Flooded roads of the latest finished simulation (or ?job=<id>) as GeoJSON lines (WGS84): OSM roads cut to
+    the parts in water, with name, ref, highway, max_depth_m, impassable (>= 0.3 m), flooded_from_min,
+    impassable_from_min. impassable_only=true keeps only the impassable parts. Empty before the first simulation."""
+    j = JOBS.get(job) if job else max((x for x in JOBS.jobs.values() if x.status == "done" and x.roads),
+                                      key=lambda x: x.finished or x.created, default=None)
+    if job and (j is None or j.status != "done"):
+        raise HTTPException(404, "unknown or unfinished job")
+    if j is not None and not j.roads:
+        raise HTTPException(404, f"no roads for this job: {j.roads_error or 'not computed'}")
+    fc = dict(type="FeatureCollection", features=[])
+    if j is not None:
+        fc = json.loads((JOBS.folder(j.id) / j.roads).read_text())
+        if impassable_only:
+            fc["features"] = [f for f in fc["features"] if f["properties"].get("impassable")]
+        fc["simulation"] = dict(id=j.id, url=f"/api/simulations/{j.id}")
     return JSONResponse(fc, media_type="application/geo+json")
 
 

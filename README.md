@@ -70,8 +70,9 @@ coarser in 10 m steps for large rectangles so the grid stays below `max_cells` (
 | POST | `/api/simulations` | start a job for a `region` or a `bbox`, returns `{"id", "status", "url"}` (HTTP 202) |
 | GET | `/api/simulations` | all jobs, newest first |
 | GET | `/api/simulations/{id}` | status (`queued`, `acquiring`, `running`, `done`, `failed`), `stage`, `progress`, summary, frames, bounds, links |
-| POST | `/api/simulation` | map frontend: simulate the visible section, wait, answer with the flood extent as GeoJSON |
+| POST | `/api/simulation`, `/api/viewport` | map frontend: simulate the visible section, wait, answer with the flood extent as GeoJSON |
 | GET | `/api/hazards?min_depth_m=0.5` | danger zones (deep water) of the latest simulation as GeoJSON, for routing |
+| GET | `/api/roads?job=…&impassable_only=…` | flooded roads of the latest (or the given) simulation as GeoJSON lines |
 | GET | `/api/simulations/{id}/files/{path}` | result files: `frame_0000.png` …, `max_depth.png`, `ui/` (GeoTIFFs, `result.json`, `flood_extent.geojson`), `input/` (bbox jobs: fetched data) |
 | GET | `/api/emulator/{region}?q_peak=…&width_h=…` | instant map: flooded area, max depth, uncertainty, `in_domain`, image URLs |
 | GET | `/api/emulator/{region}/map.png?…&layer=depth\|p_wet\|sigma` | the emulator map as PNG |
@@ -143,7 +144,7 @@ Swapping the data pipeline: the jobs only call `acquire(bbox, folder, river, set
 `{"dem", "river", "landcover", "info"}` with paths (requirements in
 `../flood-modeling/docs/scenario_format.md`); replace that function to use another data package.
 
-### One call for the map frontend: `POST /api/simulation`
+### One call for the map frontend: `POST /api/simulation` (also `/api/viewport`)
 
 For a "simulate this view" button: send the visible map section, get the flooded area back as GeoJSON in the
 same response (no polling).
@@ -158,7 +159,7 @@ same response (no polling).
 - Optional as in `/api/simulations`: `inflow` (default: `bbox.defaults.inflow` in `regions.json`, the Ahr 2021
   hydrograph), `river`, `roughness`, `simulation`, `name`.
 - The answer is a `FeatureCollection` of the area with water ≥ 0.1 m, plus a member `simulation` with `id`, `url`,
-  the `bbox` actually simulated, `cached`, `inflow`, `summary` and `hazards_url`.
+  the `bbox` actually simulated, `cached`, `inflow`, `summary`, `hazards_url`, `roads_url` and `roads_summary`.
 - The request waits for the job (data download + simulation, a few minutes) up to `sync_timeout_s` (280 s,
   below the usual proxy limit of 300 s). Then it answers 504 with the job `id` and `url`; the same request again
   keeps waiting for that job. A repeated request for a finished section answers at once from the stored result.
@@ -170,6 +171,30 @@ The deep water (≥ 0.5 m, impassable on foot and by car) of the latest finished
 e.g. as `avoid_polygons` for openrouteservice. `?job=<id>` picks a simulation, `?min_depth_m=0.1` another depth
 zone (the simulations from `/api/simulation` store 0.1 m and 0.5 m). Before the first simulation the
 `FeatureCollection` is empty.
+
+### Flooded roads: `GET /api/roads`
+
+After every simulation the backend fetches the roads for cars in the area from OpenStreetMap (cached per area)
+and cuts them to the parts that lie in water (sampled every 5 m on the depth raster). One `LineString` per
+flooded piece, in WGS84:
+
+```json
+{"type": "Feature", "geometry": {"type": "LineString", "coordinates": [[7.0441, 50.5339], [7.0452, 50.5342]]},
+ "properties": {"name": "Rotweinstraße", "ref": "B 267", "highway": "primary", "osm_id": 387808934,
+                "length_m": 240.0, "max_depth_m": 2.3, "impassable": true,
+                "flooded_from_min": 95.0, "impassable_from_min": 120.0}}
+```
+
+- `impassable`: water at least 0.3 m deep somewhere on the piece (most cars stop there).
+- `flooded_from_min` / `impassable_from_min`: simulated time when the piece first gets wet / impassable.
+- Collection `properties`: `flooded_km`, `impassable_km`, `impassable_roads` (names / numbers), `roads_km_in_area`.
+- `?job=<id>` picks a simulation (default: the latest with roads), `?impassable_only=true` keeps only the
+  impassable pieces. Also linked as `roads_url` in `/api/simulations/{id}` and in the answer of `/api/simulation`.
+- Bridges and tunnels are left out (the raster shows the valley floor below a bridge, not the deck), so a low
+  bridge reached by the water is not marked. With 20 m cells, a road right next to the river can pick up the
+  channel depth. If OpenStreetMap does not answer, the job is still `done`, with `roads_error` set.
+
+On a Leaflet map: `L.geoJSON(roads, {style: f => ({color: f.properties.impassable ? "#ff5a1f" : "#ffb27a", weight: 3})})`.
 
 ### Showing results on a map
 

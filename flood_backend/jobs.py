@@ -37,6 +37,9 @@ class Job:
     progress: float = 0.0                            # 0..1 within the current status
     inputs: dict | None = None                       # bbox jobs: data sources, cell size, river used
     key: str | None = None                           # request fingerprint: same request -> reuse this job
+    roads: str | None = None                         # flooded roads (GeoJSON, WGS84), relative to the job folder
+    roads_summary: dict | None = None                # flooded_km, impassable_km, impassable_roads, ...
+    roads_error: str | None = None                   # roads could not be fetched (the flood result is still fine)
 
     def public(self):
         d = asdict(self)
@@ -136,12 +139,35 @@ class JobManager:
             ov.png(res.max_depth, path=out / "max_depth.png")
             job.frames, job.summary = frames, res.summary()
             job.extent = "ui/flood_extent.geojson"
+            self._roads(job, res, out)
             job.status, job.stage, job.progress = "done", None, 1.0
         except Exception as e:  # report the error to the client, keep the server running
             job.status, job.error = "failed", f"{type(e).__name__}: {e}"
             (self.folder(job.id) / "error.txt").write_text(traceback.format_exc())
         job.finished = time.time()
         self._save(job)
+
+    def _roads(self, job, res, out):
+        """Flooded roads: OSM roads of the area cut to the wet parts, with depth and time. Optional: if the
+        roads cannot be fetched (e.g. OpenStreetMap busy), the job is still done, with roads_error set."""
+        from rasterio.warp import transform_bounds
+        from flood_modeling.roads import flooded_roads
+        from .acquire import fetch_roads
+        job.stage = "flooded roads"
+        self._save(job)
+        try:
+            tr, crs = res.profile["transform"], res.profile["crs"]
+            ny, nx = res.max_depth.shape
+            bbox = job.bbox or list(transform_bounds(crs, "EPSG:4326", tr.c, tr.f + ny * tr.e, tr.c + nx * tr.a, tr.f))
+            fc = flooded_roads(fetch_roads(bbox, self.acquire_settings), res.max_depth, tr, crs,
+                               threshold=res.wet_threshold, arrival_s=res.arrival_time_s, snapshots=res.snapshots,
+                               properties=dict(scenario=res.scenario.name))
+            (out / "ui" / "roads.geojson").write_text(json.dumps(fc))
+            job.roads, job.roads_summary = "ui/roads.geojson", fc["properties"]
+            job.summary = dict(job.summary or {}, flooded_roads_km=fc["properties"]["flooded_km"],
+                               impassable_roads_km=fc["properties"]["impassable_km"])
+        except Exception as e:  # noqa: BLE001 - roads are an extra, never fail the flood result for them
+            job.roads_error = f"{type(e).__name__}: {e}"
 
     def _cleanup(self):
         done = sorted((j for j in self.jobs.values() if j.status in ("done", "failed")), key=lambda j: j.created)

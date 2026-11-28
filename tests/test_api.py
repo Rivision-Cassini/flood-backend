@@ -5,11 +5,40 @@ The bbox job test replaces the data download by the floodplain test raster, so i
 """
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
+import flood_backend.app as api
 from flood_backend.app import app
+from flood_backend.jobs import JobManager
 
 client = TestClient(app)
+
+
+def fake_roads():
+    """Two roads in lon/lat over the floodplain test raster: one straight across the valley, one on the dry
+    edge (OpenStreetMap is not asked in the tests)."""
+    from pathlib import Path
+    import rasterio
+    from rasterio.warp import transform_bounds
+    dem = Path(api.__file__).resolve().parents[2] / "flood-modeling" / "data" / "test_rasters" / "02_floodplain.tif"
+    with rasterio.open(dem) as s:
+        w, so, e, n = transform_bounds(s.crs, "EPSG:4326", *s.bounds)
+    across = [[w + (e - w) * 0.5, so + (n - so) * f] for f in (0.02, 0.5, 0.98)]
+    edge = [[w + (e - w) * f, n - (n - so) * 0.01] for f in (0.1, 0.9)]
+    return [dict(id=1, coords=across, name="Valley road", ref="B 1", highway="primary"),
+            dict(id=2, coords=edge, name="Ridge road", highway="residential")]
+
+
+@pytest.fixture
+def jobs(monkeypatch, tmp_path):
+    """Jobs of a test go to a temporary folder: no cached answers from earlier runs, results/ stays clean.
+    Roads come from fake_roads() instead of OpenStreetMap."""
+    import flood_backend.acquire as acq
+    m = JobManager(tmp_path, acquire_settings=api.CONFIG.bbox.acquire)
+    monkeypatch.setattr(api, "JOBS", m)
+    monkeypatch.setattr(acq, "fetch_roads", lambda bbox, settings=None: fake_roads())
+    return m
 
 
 def test_health_and_regions():
@@ -43,7 +72,7 @@ def test_rejects_bad_requests():
     assert client.get("/api/simulations/nojob/files/../../regions.json").status_code == 404
 
 
-def test_simulation_job():
+def test_simulation_job(jobs):
     r = client.post("/api/simulations", json={
         "region": "floodplain_test", "name": "api test",
         "inflow": {"hydrograph": {"q_peak_m3s": 600, "q_base_m3s": 60, "t_peak_h": 1.0, "width_h": 0.5}},
@@ -67,6 +96,11 @@ def test_simulation_job():
     assert {f["properties"]["t_min"] for f in steps["features"]} >= {30.0, 120.0}
     meta = client.get(job["result_json_url"]).json()
     assert meta["scenario"]["setup"]["modifications"][0]["label"] == "wall"
+    roads = client.get(job["roads_url"]).json()                          # flooded roads: only the valley road
+    assert roads["features"] and {f["properties"]["name"] for f in roads["features"]} == {"Valley road"}
+    p = roads["features"][0]["properties"]
+    assert p["max_depth_m"] > 0.1 and p["length_m"] > 0 and p["flooded_from_min"] >= 0 and "impassable" in p
+    assert roads["properties"]["flooded_km"] > 0 and job["summary"]["flooded_roads_km"] > 0
 
 
 AHR_BOX = [7.00, 50.50, 7.25, 50.57]
@@ -106,11 +140,10 @@ def fake_acquire(calls):
     return acquire
 
 
-def test_bbox_job(monkeypatch):
+def test_bbox_job(monkeypatch, jobs):
     """bbox job end to end with the data step replaced by the floodplain test raster (no downloads)."""
     import json
     import flood_backend.acquire as acq
-    from flood_backend.app import JOBS
     calls = []
     monkeypatch.setattr(acq, "acquire", fake_acquire(calls))
     r = client.post("/api/simulations", json={
@@ -130,7 +163,7 @@ def test_bbox_job(monkeypatch):
     assert [f["properties"]["kind"] for f in region["features"]] == ["area", "river"]
     ext = client.get(job["extent_url"]).json()
     assert ext["features"] and {f["properties"]["min_depth_m"] for f in ext["features"]} == {0.1, 0.5}
-    meta = json.loads((JOBS.dir / jid / "job.json").read_text())
+    meta = json.loads((jobs.dir / jid / "job.json").read_text())
     assert meta["scenario"]["roughness"]["scale"] == 1.2 and meta["scenario"]["terrain"]["dem"].endswith(".tif")
 
 
@@ -150,7 +183,7 @@ VIEW = {"bbox": [6.5, 50.3, 7.5, 50.8], "center": [7.1, 50.55], "zoom": 10,
         "simulation": {"duration_h": 2, "output_every_min": 30}}
 
 
-def test_view_simulation_and_hazards(monkeypatch):
+def test_view_simulation_and_hazards(monkeypatch, jobs):
     """The frontend's button: map section in, flood GeoJSON out (waits for the job), cached on repeat; the deep
     water of the latest simulation is served as routing hazards."""
     import flood_backend.acquire as acq
@@ -168,7 +201,7 @@ def test_view_simulation_and_hazards(monkeypatch):
     assert sim["bbox"] != VIEW["bbox"] and sim["inflow"] == INFLOW and not sim["cached"]
     assert calls == [(sim["bbox"], None)]
 
-    again = client.post("/api/simulation", json=VIEW).json()             # same request: answered from the job
+    again = client.post("/api/viewport", json=VIEW).json()               # same request (frontend's URL): cached
     assert again["simulation"]["cached"] and again["simulation"]["id"] == sim["id"] and len(calls) == 1
 
     hz = client.get("/api/hazards").json()
@@ -178,14 +211,20 @@ def test_view_simulation_and_hazards(monkeypatch):
         "min_depth_m"] == 0.1
     assert client.get("/api/hazards?job=nojob").status_code == 404
 
+    rd = client.get(sim["roads_url"]).json()                             # flooded roads of this simulation
+    assert rd["features"] and rd["simulation"]["id"] == sim["id"] and sim["roads_summary"]["flooded_km"] > 0
+    assert client.get("/api/roads").json()["simulation"]["id"] == sim["id"]     # latest simulation
+    imp = client.get("/api/roads?impassable_only=true").json()
+    assert all(f["properties"]["impassable"] for f in imp["features"])
 
-def test_view_simulation_timeout_and_errors(monkeypatch):
+
+def test_view_simulation_timeout_and_errors(monkeypatch, jobs):
     import flood_backend.acquire as acq
     from flood_backend.app import CONFIG
     calls = []
     monkeypatch.setattr(acq, "acquire", fake_acquire(calls))
     monkeypatch.setitem(CONFIG.bbox.defaults, "inflow", INFLOW)
-    view = dict(VIEW, simulation={"duration_h": 1.5, "output_every_min": 30})   # not cached by the test above
+    view = VIEW
     monkeypatch.setattr(CONFIG, "sync_timeout_s", 0.0)
     r = client.post("/api/simulation", json=view)
     assert r.status_code == 504 and r.json()["detail"]["url"].startswith("/api/simulations/")
