@@ -1,7 +1,11 @@
 """Server configuration: regions with their prepared input data (regions.json).
 
 The client never sends file paths. A region bundles the terrain, river and roughness files that live on the
-server; requests only choose a region and send scenario parameters.
+server; requests only choose a region (or draw a rectangle, see "bbox") and send scenario parameters.
+
+"bbox" settings: limits and defaults for rectangles drawn on the map, where the server fetches the data itself
+(flood_backend.acquire): max_side_km, min_side_km, area [W, S, E, N], cache_dir, dgm1_index, dgm1_tile_dirs, dx_min, max_cells,
+roughness (channel n), defaults (simulation).
 """
 from __future__ import annotations
 
@@ -51,6 +55,16 @@ class Region:
 
 
 @dataclass
+class BboxConfig:
+    max_side_km: float = 30.0
+    min_side_km: float = 1.0
+    area: list = field(default_factory=lambda: [-25.0, 34.0, 45.0, 72.0])   # W S E N: Europe (ETRS89 UTM, EFAS)
+    roughness: dict = field(default_factory=lambda: {"channel": 0.035})
+    defaults: dict = field(default_factory=lambda: {"simulation": {"duration_h": 20, "output_every_min": 15}})
+    acquire: object = None                  # flood_backend.acquire.AcquireSettings
+
+
+@dataclass
 class Config:
     regions: dict
     results_dir: Path
@@ -58,6 +72,22 @@ class Config:
     max_duration_h: float = 48.0
     backend: str = "auto"
     source: Path = field(default=DEFAULT_CONFIG)
+    bbox: BboxConfig = field(default_factory=BboxConfig)
+
+
+def _bbox_config(d, base):
+    from .acquire import AcquireSettings
+    rel = lambda p: p if Path(p).is_absolute() else str((base / p).resolve())  # noqa: E731
+    index = d.get("dgm1_index")
+    acq = AcquireSettings(cache_dir=Path(rel(d.get("cache_dir", "cache"))),
+                          dgm1_index=index if not index or str(index).startswith("http") else rel(index),
+                          dgm1_tile_dirs=[rel(p) for p in d.get("dgm1_tile_dirs", [])],
+                          dx_min=float(d.get("dx_min", 20.0)), max_cells=int(d.get("max_cells", 1_000_000)))
+    b = BboxConfig(acquire=acq)
+    for k in ("max_side_km", "min_side_km", "area", "roughness", "defaults"):
+        if k in d:
+            setattr(b, k, d[k])
+    return b
 
 
 def load_config(path=DEFAULT_CONFIG):
@@ -68,4 +98,5 @@ def load_config(path=DEFAULT_CONFIG):
                            r.get("emulator"), base) for rid, r in d["regions"].items()}
     results = Path(d.get("results_dir", "results"))
     results = results if results.is_absolute() else base / results
-    return Config(regions, results, d.get("keep_jobs", 50), d.get("max_duration_h", 48.0), d.get("backend", "auto"), path)
+    return Config(regions, results, d.get("keep_jobs", 50), d.get("max_duration_h", 48.0), d.get("backend", "auto"),
+                  path, _bbox_config(d.get("bbox", {}), base))

@@ -4,7 +4,8 @@
 
 Endpoints (all JSON unless noted):
   GET  /api/regions                       regions with their defaults and emulator parameters
-  POST /api/simulations                   start a simulation job (scenario parameters only, no file paths)
+  POST /api/simulations                   start a simulation job for a region or a rectangle (bbox) drawn on the
+                                          map (scenario parameters only, no file paths)
   GET  /api/simulations/{id}              status, summary, PNG frames + bounds for the map
   GET  /api/simulations/{id}/files/...    result files (PNG frames, UI GeoTIFFs, result.json)
   GET  /api/emulator/{region}?q_peak=..   instant map from the trained emulator (stats + image URL)
@@ -25,7 +26,7 @@ from .config import load_config
 from .jobs import JobManager
 
 CONFIG = load_config()
-JOBS = JobManager(CONFIG.results_dir, keep=CONFIG.keep_jobs)
+JOBS = JobManager(CONFIG.results_dir, keep=CONFIG.keep_jobs, acquire_settings=CONFIG.bbox.acquire)
 app = FastAPI(title="Flood simulation API", version="0.1.0")
 
 
@@ -82,8 +83,14 @@ class Settings(Strict):
     output_every_min: float | None = Field(None, ge=1, le=240)
 
 
+class River(Strict):
+    name: str = Field(min_length=1, max_length=100)    # river name as in OpenStreetMap, e.g. "Ahr"
+
+
 class SimulationRequest(Strict):
-    region: str
+    region: str | None = None                         # a prepared region on the server ...
+    bbox: list[float] | None = Field(None, min_length=4, max_length=4)   # ... or a rectangle [W, S, E, N] (WGS84)
+    river: River | None = None                        # bbox only: which river (default: longest crossing the box)
     name: str | None = None
     inflow: Inflow | None = None                      # default: the region's default inflow
     roughness: Roughness | None = None
@@ -91,12 +98,73 @@ class SimulationRequest(Strict):
     simulation: Settings | None = None
     polygons: Polygons | None = None                  # flood extent polygons: depth thresholds, per time step
 
+    @model_validator(mode="after")
+    def region_or_bbox(self):
+        if (self.region is None) == (self.bbox is None):
+            raise ValueError("give exactly one of region, bbox")
+        if self.river is not None and self.bbox is None:
+            raise ValueError("river can only be chosen together with bbox")
+        if self.bbox is not None:
+            w, s, e, n = self.bbox
+            if not (-180 <= w < e <= 180 and -90 <= s < n <= 90):
+                raise ValueError("bbox must be [west, south, east, north] in degrees (WGS84) with west < east and "
+                                 "south < north")
+            if self.inflow is None:
+                raise ValueError("a bbox request needs inflow (the discharge where the river enters the box)")
+        return self
+
 
 def _region(rid):
     r = CONFIG.regions.get(rid)
     if r is None:
         raise HTTPException(404, f"unknown region '{rid}'")
     return r
+
+
+def _check_bbox(req: SimulationRequest):
+    from .acquire import bbox_size_km
+    b = CONFIG.bbox
+    wk, hk = bbox_size_km(req.bbox)
+    if max(wk, hk) > b.max_side_km:
+        raise HTTPException(422, f"rectangle is {wk:.1f} x {hk:.1f} km; the server allows at most "
+                                 f"{b.max_side_km:g} km per side")
+    if min(wk, hk) < b.min_side_km:
+        raise HTTPException(422, f"rectangle is {wk:.1f} x {hk:.1f} km; it needs at least {b.min_side_km:g} km per side")
+    w, s, e, n = req.bbox
+    aw, as_, ae, an = b.area
+    if not (aw <= w and e <= ae and as_ <= s and n <= an):
+        raise HTTPException(422, f"rectangle lies outside the area this server covers ({aw}..{ae} E, {as_}..{an} N); "
+                                 "bbox is [west, south, east, north], longitude first")
+    for i, m in enumerate(req.modifications):
+        if m.crs.upper() in ("EPSG:4326", "OGC:CRS84") and not all(w <= x <= e and s <= y <= n for x, y, *_ in m.polygon):
+            raise HTTPException(422, f"modifications[{i}] lies (partly) outside the rectangle")
+
+
+def build_bbox_scenario(req: SimulationRequest):
+    """bbox request -> scenario dict without terrain and land cover; the job fills them in after fetching the
+    data (flood_backend.acquire). Everything else is checked now, so a bad request fails before any download."""
+    _check_bbox(req)
+    b = CONFIG.bbox
+    rough = dict(b.roughness)
+    if req.roughness:
+        rough["scale"] = req.roughness.scale
+        if req.roughness.channel:
+            rough["channel"] = req.roughness.channel
+    sim = {**b.defaults.get("simulation", {}), **(req.simulation.model_dump(exclude_none=True) if req.simulation else {})}
+    if sim.get("duration_h", 20) > CONFIG.max_duration_h:
+        raise HTTPException(422, f"duration_h above the server limit of {CONFIG.max_duration_h} h")
+    sim["backend"] = CONFIG.backend
+    w, s, e, n = req.bbox
+    d = dict(version=1, name=req.name or f"Area {w:.3f}, {s:.3f} - {e:.3f}, {n:.3f}",
+             inflow=req.inflow.model_dump(exclude_none=True), roughness=rough,
+             modifications=[m.model_dump(exclude_none=True) for m in req.modifications], simulation=sim,
+             output=dict(polygons=req.polygons.model_dump()) if req.polygons else {})
+    from flood_modeling.scenario import validate
+    try:
+        validate(dict(d, terrain=dict(dem="(fetched)", river="(fetched)")))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return d
 
 
 def build_scenario(req: SimulationRequest):
@@ -129,7 +197,8 @@ def build_scenario(req: SimulationRequest):
 # ---------------------------------------------------------------------------------------------- regions
 @app.get("/api/health")
 def health():
-    return dict(ok=True, regions=len(CONFIG.regions), jobs=len(JOBS.jobs))
+    return dict(ok=True, regions=len(CONFIG.regions), jobs=len(JOBS.jobs),
+                bbox=dict(max_side_km=CONFIG.bbox.max_side_km, min_side_km=CONFIG.bbox.min_side_km))
 
 
 @app.get("/api/regions")
@@ -165,7 +234,11 @@ def _overlay_for_dem(r):
 # ---------------------------------------------------------------------------------------------- simulations
 @app.post("/api/simulations", status_code=202)
 def start_simulation(req: SimulationRequest):
-    job = JOBS.submit(req.region, build_scenario(req))
+    if req.bbox is not None:
+        job = JOBS.submit("bbox", build_bbox_scenario(req), bbox=list(req.bbox),
+                          river=req.river.name if req.river else None)
+    else:
+        job = JOBS.submit(req.region, build_scenario(req))
     return dict(id=job.id, status=job.status, url=f"/api/simulations/{job.id}")
 
 
@@ -182,6 +255,8 @@ def simulation(job_id: str):
     d = j.public()
     base = f"/api/simulations/{job_id}/files"
     d["frames"] = [dict(f, url=f"{base}/{f['image']}") for f in j.frames]
+    if (JOBS.folder(job_id) / "input" / "region.geojson").exists():
+        d["region_url"] = f"{base}/input/region.geojson"          # rectangle + river course used
     if j.status == "done":
         d["max_depth_url"] = f"{base}/max_depth.png"
         d["result_json_url"] = f"{base}/ui/result.json"

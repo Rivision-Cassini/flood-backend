@@ -1,10 +1,14 @@
 # flood-backend
 
-HTTP API around the flood model [`flood_modeling`](https://github.com/Rivision-Cassini/flood-modeling). The server keeps the prepared region
-data (terrain, river, land cover) and the trained emulators; clients only send scenario parameters.
+HTTP API around the flood model [`flood_modeling`](https://github.com/Rivision-Cassini/flood-modeling). Clients only send scenario
+parameters, never file paths. The area is either a **prepared region** (terrain, river, land cover and a trained
+emulator kept on the server) or **any rectangle drawn on the map**: then the server fetches the data itself.
 
 - **Simulation jobs**: a request becomes a flood_modeling scenario, runs in a background worker (one at a time,
-  so the GPU is not shared) and produces PNG frames for the web map plus the full UI export.
+  so the GPU is not shared) and produces flood extent polygons (GeoJSON), PNG frames for the web map and the
+  full UI export.
+- **Rectangles (bbox)**: terrain, river and land cover are fetched for the rectangle first
+  ([`flood_backend/acquire.py`](flood_backend/acquire.py)), then the simulation runs.
 - **Emulator**: instant maximum-depth maps (about 1 ms) for sliders in the UI, with uncertainty and flood
   probability.
 
@@ -13,6 +17,7 @@ data (terrain, river, land cover) and the trained emulators; clients only send s
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ../flood-modeling[dev]     # the flood model (MLX GPU support on Apple Silicon)
+pip install -e ../flood-modeling/handover/flood_data   # data acquisition for rectangles (bbox requests)
 pip install -e ".[test]"
 uvicorn flood_backend.app:app --port 8000
 # interactive API docs: http://localhost:8000/docs
@@ -40,16 +45,32 @@ relative to the config file.
 A region without its data files is listed with `"available": false`; without an emulator file the emulator
 endpoints return 404 for it.
 
+Settings for rectangles (`"bbox"` in `regions.json`, all optional):
+
+```json
+"bbox": {
+  "max_side_km": 30, "min_side_km": 1, "area": [-25, 34, 45, 72],
+  "cache_dir": "cache", "dgm1_tile_dirs": ["../flood-modeling/data/ahr/dgm1_tiles"],
+  "dx_min": 20, "max_cells": 1000000,
+  "roughness": {"channel": 0.035},
+  "defaults": {"simulation": {"duration_h": 20, "output_every_min": 15}}
+}
+```
+
+`area` is the region the server accepts rectangles in (W, S, E, N; default Europe). Cells are `dx_min` metres,
+coarser in 10 m steps for large rectangles so the grid stays below `max_cells` (30 x 30 km -> 30 m).
+`dgm1_tile_dirs` are folders with DGM1 tiles already on disk; everything downloaded goes to `cache_dir`.
+
 ## API
 
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/health` | liveness |
 | GET | `/api/regions` | regions: availability, map bounds, defaults, emulator parameters and ranges |
-| POST | `/api/simulations` | start a job, returns `{"id", "status", "url"}` (HTTP 202) |
+| POST | `/api/simulations` | start a job for a `region` or a `bbox`, returns `{"id", "status", "url"}` (HTTP 202) |
 | GET | `/api/simulations` | all jobs, newest first |
-| GET | `/api/simulations/{id}` | status (`queued`, `running`, `done`, `failed`), summary, frames, bounds, links |
-| GET | `/api/simulations/{id}/files/{path}` | result files: `frame_0000.png` …, `max_depth.png`, `ui/` (GeoTIFFs, `result.json`) |
+| GET | `/api/simulations/{id}` | status (`queued`, `acquiring`, `running`, `done`, `failed`), `stage`, `progress`, summary, frames, bounds, links |
+| GET | `/api/simulations/{id}/files/{path}` | result files: `frame_0000.png` …, `max_depth.png`, `ui/` (GeoTIFFs, `result.json`, `flood_extent.geojson`), `input/` (bbox jobs: fetched data) |
 | GET | `/api/emulator/{region}?q_peak=…&width_h=…` | instant map: flooded area, max depth, uncertainty, `in_domain`, image URLs |
 | GET | `/api/emulator/{region}/map.png?…&layer=depth\|p_wet\|sigma` | the emulator map as PNG |
 | GET | `/api/emulator/{region}/extent.geojson?…&thresholds=0.1,0.5` | flood extent of the emulator map as GeoJSON polygons |
@@ -76,6 +97,49 @@ Every field except `region` is optional (region defaults apply). The fields mean
 file format of flood_modeling (`docs/scenario_format.md`), with one restriction: **clients cannot pass file
 paths** (no `terrain`, no `inflow.csv`, no roughness rasters, no GeoJSON files). Inflow is `hydrograph` or an
 inline `series`; roughness is a `scale` on the region's roughness and optionally the `channel` value.
+
+### Simulating any rectangle on the map
+
+Send `bbox` instead of `region`: `[west, south, east, north]` in degrees (WGS84, longitude first; Leaflet's
+`getBounds()` gives `[[south, west], [north, east]]`, so reorder). `inflow` is required: the discharge where the
+river enters the rectangle.
+
+```http
+POST /api/simulations
+{
+  "bbox": [7.00, 50.50, 7.25, 50.57],
+  "name": "Ahr, peak 950 m3/s at Altenahr",
+  "inflow": {"hydrograph": {"q_peak_m3s": 950, "q_base_m3s": 20, "t_peak_h": 8, "width_h": 3}},
+  "river": {"name": "Ahr"},
+  "simulation": {"duration_h": 20, "output_every_min": 15},
+  "polygons": {"thresholds_m": [0.1, 0.5]}
+}
+```
+
+- `river` (optional): which river to simulate, by its OpenStreetMap name. Default: the named river with the
+  longest course inside the rectangle that enters it on one side and leaves it on another.
+- `modifications` must lie inside the rectangle.
+- Checked at once (HTTP 422 with a message): order and range of the bbox, side lengths (`max_side_km`,
+  `min_side_km`), the covered `area`, modifications outside the rectangle, missing inflow.
+
+The job then runs in two steps; `status`, `stage` and `progress` (0..1 within the step) say where it is:
+
+| status | stage | what happens |
+|---|---|---|
+| `acquiring` | `river course (OpenStreetMap)` | longest river crossing the box (answers cached per area) |
+| `acquiring` | `terrain (DGM1)` / `terrain (Copernicus GLO-30)` | DGM1 if the box lies fully in Rhineland-Palatinate (tiles cached), else GLO-30 |
+| `acquiring` | `land cover (ESA WorldCover)` | WorldCover classes on the terrain grid (roughness) |
+| `running` | `simulation`, `export` | the flood model on the GPU |
+| `failed` | | `error` says why, e.g. "no river crosses the area" |
+
+Once the data is there, `region_url` points to a GeoJSON with the rectangle and the river course used (show it
+so the user sees which river was simulated), and `inputs` lists the sources, cell size and attributions.
+The result (`extent_url`, `frames`, `summary`) is the same as for a region. There is no emulator for rectangles
+(it is trained per region), so each change of parameters is a new simulation of a few minutes.
+
+Swapping the data pipeline: the jobs only call `acquire(bbox, folder, river, settings, progress)` and expect
+`{"dem", "river", "landcover", "info"}` with paths (requirements in
+`../flood-modeling/docs/scenario_format.md`); replace that function to use another data package.
 
 ### Showing results on a map
 
@@ -105,4 +169,5 @@ or an image source in MapLibre (corner coordinates). The PNGs are transparent wh
 - The GPU version of the model needs Apple Silicon (MLX). On a Linux server the CPU version runs (slower).
 - Results are kept for the last `keep_jobs` jobs and reloaded after a restart.
 
-Tests: `python -m pytest tests/ -q` (uses the floodplain test raster of flood-modeling).
+Tests: `python -m pytest tests/ -q` (uses the floodplain test raster of flood-modeling; the bbox job test
+replaces the downloads by that raster, so it runs offline).

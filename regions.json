@@ -3,6 +3,17 @@
   "keep_jobs": 50,
   "max_duration_h": 48,
   "backend": "auto",
+  "bbox": {
+    "max_side_km": 30,
+    "min_side_km": 1,
+    "area": [-25, 34, 45, 72],
+    "cache_dir": "cache",
+    "dgm1_tile_dirs": ["../flood-modeling/data/ahr/dgm1_tiles"],
+    "dx_min": 20,
+    "max_cells": 1000000,
+    "roughness": {"channel": 0.035},
+    "defaults": {"simulation": {"duration_h": 20, "output_every_min": 15}}
+  },
   "regions": {
     "floodplain_test": {
       "name": "Floodplain test raster (synthetic)",

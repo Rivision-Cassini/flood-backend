@@ -1,6 +1,9 @@
 """Simulation jobs: a request becomes a scenario, runs in a background worker and writes its results to
 results/<job id>/ (UI export of flood_modeling + PNG frames + job.json). One worker: the GPU runs one job at a
-time, the others wait in the queue. Finished jobs are reloaded after a restart."""
+time, the others wait in the queue. Finished jobs are reloaded after a restart.
+
+Jobs for a rectangle drawn on the map (bbox) first fetch their input data (status "acquiring", files in
+results/<job id>/input/), then simulate ("running"). `stage` and `progress` (0..1) tell the client where it is."""
 from __future__ import annotations
 
 import json
@@ -19,7 +22,7 @@ class Job:
     id: str
     region: str
     scenario: dict
-    status: str = "queued"            # queued | running | done | failed
+    status: str = "queued"            # queued | acquiring | running | done | failed
     created: float = field(default_factory=time.time)
     started: float | None = None
     finished: float | None = None
@@ -28,6 +31,11 @@ class Job:
     frames: list = field(default_factory=list)       # [{"t_min": .., "image": "frame_0000.png"}]
     bounds: list | None = None                       # [[S, W], [N, E]]
     extent: str | None = None                        # flood extent polygons (GeoJSON, WGS84)
+    bbox: list | None = None                         # [W, S, E, N] for a rectangle drawn on the map
+    river: str | None = None                         # requested river name (bbox jobs), None = automatic
+    stage: str | None = None                         # what the job is doing right now
+    progress: float = 0.0                            # 0..1 within the current status
+    inputs: dict | None = None                       # bbox jobs: data sources, cell size, river used
 
     def public(self):
         d = asdict(self)
@@ -36,7 +44,8 @@ class Job:
 
 
 class JobManager:
-    def __init__(self, results_dir, keep=50):
+    def __init__(self, results_dir, keep=50, acquire_settings=None):
+        self.acquire_settings = acquire_settings
         self.dir = Path(results_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.keep = keep
@@ -46,14 +55,14 @@ class JobManager:
         for f in sorted(self.dir.glob("*/job.json")):              # results survive a restart
             try:
                 j = Job(**json.loads(f.read_text()))
-                if j.status in ("queued", "running"):
+                if j.status in ("queued", "acquiring", "running"):
                     j.status, j.error = "failed", "server restarted while the job was running"
                 self.jobs[j.id] = j
             except Exception:
                 pass
 
-    def submit(self, region, scenario_dict):
-        job = Job(id=uuid.uuid4().hex[:12], region=region, scenario=scenario_dict)
+    def submit(self, region, scenario_dict, bbox=None, river=None):
+        job = Job(id=uuid.uuid4().hex[:12], region=region, scenario=scenario_dict, bbox=bbox, river=river)
         with self.lock:
             self.jobs[job.id] = job
         self._save(job)
@@ -72,15 +81,40 @@ class JobManager:
         d.mkdir(parents=True, exist_ok=True)
         (d / "job.json").write_text(json.dumps(asdict(job), indent=1, default=str))
 
+    def _progress(self, job, fraction, stage=None):
+        job.progress = round(float(fraction), 3)
+        if stage:
+            job.stage = stage
+        self._save(job)
+
+    def _acquire(self, job, out):
+        """bbox job: fetch terrain, river and land cover, then complete the scenario with their paths."""
+        from flood_modeling.scenario import validate
+        from .acquire import acquire
+        job.status, job.progress = "acquiring", 0.0
+        self._save(job)
+        files = acquire(job.bbox, out / "input", river=job.river, settings=self.acquire_settings,
+                        progress=lambda f, m: self._progress(job, f, m))
+        job.inputs = files["info"]
+        sc = job.scenario
+        sc["terrain"] = dict(dem=files["dem"], river=files["river"], channel_depth_m=files["info"]["channel_depth_m"])
+        if files.get("landcover"):
+            sc["roughness"] = dict(sc.get("roughness", {}), landcover=files["landcover"])
+        validate(sc)
+
     def _run(self, job):
         from flood_modeling.scenario import Scenario, simulate
         from .render import Overlay
-        job.status, job.started = "running", time.time()
-        self._save(job)
+        job.started = time.time()
         try:
             out = self.folder(job.id)
+            if job.bbox:
+                self._acquire(job, out)
+            job.status, job.stage, job.progress = "running", "simulation", 0.0
+            self._save(job)
             sc = Scenario.from_dict(job.scenario, base_dir=out)
-            res = simulate(sc)
+            res = simulate(sc, progress=lambda f: self._progress(job, f))
+            job.stage = "export"
             res.export(out / "ui")
             ov = Overlay(res.profile["transform"], res.profile["crs"], res.max_depth.shape)
             job.bounds = ov.bounds
@@ -92,7 +126,7 @@ class JobManager:
             ov.png(res.max_depth, path=out / "max_depth.png")
             job.frames, job.summary = frames, res.summary()
             job.extent = "ui/flood_extent.geojson"
-            job.status = "done"
+            job.status, job.stage, job.progress = "done", None, 1.0
         except Exception as e:  # report the error to the client, keep the server running
             job.status, job.error = "failed", f"{type(e).__name__}: {e}"
             (self.folder(job.id) / "error.txt").write_text(traceback.format_exc())
