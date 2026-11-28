@@ -36,6 +36,7 @@ class Job:
     stage: str | None = None                         # what the job is doing right now
     progress: float = 0.0                            # 0..1 within the current status
     inputs: dict | None = None                       # bbox jobs: data sources, cell size, river used
+    key: str | None = None                           # request fingerprint: same request -> reuse this job
 
     def public(self):
         d = asdict(self)
@@ -61,8 +62,8 @@ class JobManager:
             except Exception:
                 pass
 
-    def submit(self, region, scenario_dict, bbox=None, river=None):
-        job = Job(id=uuid.uuid4().hex[:12], region=region, scenario=scenario_dict, bbox=bbox, river=river)
+    def submit(self, region, scenario_dict, bbox=None, river=None, key=None):
+        job = Job(id=uuid.uuid4().hex[:12], region=region, scenario=scenario_dict, bbox=bbox, river=river, key=key)
         with self.lock:
             self.jobs[job.id] = job
         self._save(job)
@@ -72,6 +73,15 @@ class JobManager:
 
     def get(self, job_id):
         return self.jobs.get(job_id)
+
+    def find(self, key):
+        """Newest job for this request fingerprint that is done or still on its way (failed jobs are retried)."""
+        hits = [j for j in self.jobs.values() if j.key == key and j.status != "failed"]
+        return max(hits, key=lambda j: j.created) if hits else None
+
+    def latest_done(self):
+        done = [j for j in self.jobs.values() if j.status == "done" and j.extent]
+        return max(done, key=lambda j: j.finished or j.created) if done else None
 
     def folder(self, job_id):
         return self.dir / job_id

@@ -3,6 +3,7 @@
   "keep_jobs": 50,
   "max_duration_h": 48,
   "backend": "auto",
+  "sync_timeout_s": 280,
   "bbox": {
     "max_side_km": 30,
     "min_side_km": 1,
@@ -12,7 +13,10 @@
     "dx_min": 20,
     "max_cells": 1000000,
     "roughness": {"channel": 0.035},
-    "defaults": {"simulation": {"duration_h": 20, "output_every_min": 15}}
+    "defaults": {
+      "inflow": {"hydrograph": {"q_peak_m3s": 950, "q_base_m3s": 20, "t_peak_h": 8, "width_h": 3}},
+      "simulation": {"duration_h": 20, "output_every_min": 15}
+    }
   },
   "regions": {
     "floodplain_test": {

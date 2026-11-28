@@ -70,6 +70,8 @@ coarser in 10 m steps for large rectangles so the grid stays below `max_cells` (
 | POST | `/api/simulations` | start a job for a `region` or a `bbox`, returns `{"id", "status", "url"}` (HTTP 202) |
 | GET | `/api/simulations` | all jobs, newest first |
 | GET | `/api/simulations/{id}` | status (`queued`, `acquiring`, `running`, `done`, `failed`), `stage`, `progress`, summary, frames, bounds, links |
+| POST | `/api/simulation` | map frontend: simulate the visible section, wait, answer with the flood extent as GeoJSON |
+| GET | `/api/hazards?min_depth_m=0.5` | danger zones (deep water) of the latest simulation as GeoJSON, for routing |
 | GET | `/api/simulations/{id}/files/{path}` | result files: `frame_0000.png` …, `max_depth.png`, `ui/` (GeoTIFFs, `result.json`, `flood_extent.geojson`), `input/` (bbox jobs: fetched data) |
 | GET | `/api/emulator/{region}?q_peak=…&width_h=…` | instant map: flooded area, max depth, uncertainty, `in_domain`, image URLs |
 | GET | `/api/emulator/{region}/map.png?…&layer=depth\|p_wet\|sigma` | the emulator map as PNG |
@@ -140,6 +142,34 @@ The result (`extent_url`, `frames`, `summary`) is the same as for a region. Ther
 Swapping the data pipeline: the jobs only call `acquire(bbox, folder, river, settings, progress)` and expect
 `{"dem", "river", "landcover", "info"}` with paths (requirements in
 `../flood-modeling/docs/scenario_format.md`); replace that function to use another data package.
+
+### One call for the map frontend: `POST /api/simulation`
+
+For a "simulate this view" button: send the visible map section, get the flooded area back as GeoJSON in the
+same response (no polling).
+
+```json
+{"bbox": [6.95, 50.48, 7.30, 50.60], "center": [7.12, 50.54], "zoom": 12}
+```
+
+- `bbox` is `[west, south, east, north]` (Leaflet: `[b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]`).
+  A section larger than `max_side_km` is cut to that size around `center`, a smaller one than `min_side_km` is
+  widened. Other fields (`zoom`) are ignored.
+- Optional as in `/api/simulations`: `inflow` (default: `bbox.defaults.inflow` in `regions.json`, the Ahr 2021
+  hydrograph), `river`, `roughness`, `simulation`, `name`.
+- The answer is a `FeatureCollection` of the area with water ≥ 0.1 m, plus a member `simulation` with `id`, `url`,
+  the `bbox` actually simulated, `cached`, `inflow`, `summary` and `hazards_url`.
+- The request waits for the job (data download + simulation, a few minutes) up to `sync_timeout_s` (280 s,
+  below the usual proxy limit of 300 s). Then it answers 504 with the job `id` and `url`; the same request again
+  keeps waiting for that job. A repeated request for a finished section answers at once from the stored result.
+- Errors: 422 with `detail` (bad bbox, outside the covered area, no river in the section, …).
+
+### Danger zones for routing: `GET /api/hazards`
+
+The deep water (≥ 0.5 m, impassable on foot and by car) of the latest finished simulation as GeoJSON polygons,
+e.g. as `avoid_polygons` for openrouteservice. `?job=<id>` picks a simulation, `?min_depth_m=0.1` another depth
+zone (the simulations from `/api/simulation` store 0.1 m and 0.5 m). Before the first simulation the
+`FeatureCollection` is empty.
 
 ### Showing results on a map
 

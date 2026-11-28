@@ -8,19 +8,26 @@ Endpoints (all JSON unless noted):
                                           map (scenario parameters only, no file paths)
   GET  /api/simulations/{id}              status, summary, PNG frames + bounds for the map
   GET  /api/simulations/{id}/files/...    result files (PNG frames, UI GeoTIFFs, result.json)
+  POST /api/simulation                    map frontend: simulate the visible map section, wait, answer with the
+                                          flood extent as GeoJSON (default inflow, same request = cached answer)
+  GET  /api/hazards                       danger zones for routing: deep water (>= 0.5 m) of the latest simulation
   GET  /api/emulator/{region}?q_peak=..   instant map from the trained emulator (stats + image URL)
   GET  /api/emulator/{region}/map.png     the emulator map itself (layer=depth | p_wet | sigma)
 """
 from __future__ import annotations
 
+import asyncio
 import copy
+import hashlib
+import json
+import time
 from collections import OrderedDict
 from typing import Literal
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .config import load_config
 from .jobs import JobManager
@@ -273,6 +280,105 @@ def simulation_file(job_id: str, path: str):
     if not f.is_relative_to(folder) or not f.is_file():
         raise HTTPException(404, "no such file")
     return FileResponse(f)
+
+
+# ---------------------------------------------------------------------------------------------- map frontend
+class ViewRequest(BaseModel):
+    """What the map frontend sends for its "simulate" button: the visible map section, optionally parameters."""
+    model_config = ConfigDict(extra="ignore")                 # e.g. "zoom": accepted, not needed
+    bbox: list[float] = Field(min_length=4, max_length=4)    # visible section [W, S, E, N] (WGS84)
+    center: list[float] | None = Field(None, min_length=2, max_length=2)   # map centre [lng, lat]
+    river: River | None = None
+    inflow: Inflow | None = None                              # default: bbox.defaults.inflow in regions.json
+    roughness: Roughness | None = None
+    simulation: Settings | None = None
+    name: str | None = None
+
+
+def fit_bbox(bbox, center=None):
+    """Fit the map section into the allowed side lengths (bbox.min_side_km .. max_side_km): a section that is too
+    large (zoomed out) is cut to the maximum around the map centre, a too small one is widened."""
+    from .acquire import bbox_size_km
+    w, s, e, n = bbox
+    if not (-180 <= w < e <= 180 and -90 <= s < n <= 90):
+        raise HTTPException(422, "bbox must be [west, south, east, north] in degrees (WGS84) with west < east and "
+                                 "south < north")
+    cx, cy = center if center and w <= center[0] <= e and s <= center[1] <= n else ((w + e) / 2, (s + n) / 2)
+    wk, hk = bbox_size_km(bbox)
+    lo_km, hi_km = CONFIG.bbox.min_side_km * 1.001, CONFIG.bbox.max_side_km * 0.999
+
+    def side(a, b, c, km):
+        target = min(max(km, lo_km), hi_km)
+        if target == km:
+            return a, b
+        half = (b - a) * target / km / 2                      # degrees, at this latitude
+        return c - half, c + half
+
+    w, e = side(w, e, cx, wk)
+    s, n = side(s, n, cy, hk)
+    return [round(v, 5) for v in (w, s, e, n)]
+
+
+def _zone(fc, min_depth_m):
+    """Keep one zone of an extent FeatureCollection: the smallest depth threshold >= min_depth_m."""
+    ts = sorted({f["properties"].get("min_depth_m", 0.0) for f in fc["features"]})
+    pick = next((t for t in ts if t >= min_depth_m - 1e-9), None)
+    fc["features"] = [f for f in fc["features"] if f["properties"].get("min_depth_m", 0.0) == pick]
+    return fc
+
+
+@app.post("/api/simulation")
+async def simulate_view(view: ViewRequest):
+    """Simulate the visible map section and answer with the flooded area (>= 0.1 m) as GeoJSON polygons (WGS84).
+
+    Waits for the job (data download + simulation, a few minutes) up to sync_timeout_s. The same request again
+    returns the finished result at once, or keeps waiting for the running job (e.g. after a 504). The member
+    "simulation" in the answer holds the job id, the rectangle actually simulated and the summary."""
+    bbox = fit_bbox(view.bbox, view.center)
+    inflow = view.inflow.model_dump(exclude_none=True) if view.inflow else CONFIG.bbox.defaults.get("inflow")
+    if inflow is None:
+        raise HTTPException(422, "send inflow: the server has no default inflow for rectangles (bbox.defaults.inflow)")
+    body = dict(bbox=bbox, inflow=inflow, name=view.name, polygons=dict(thresholds_m=[0.1, 0.5]))
+    for k in ("river", "roughness", "simulation"):
+        if getattr(view, k) is not None:
+            body[k] = getattr(view, k).model_dump(exclude_none=True)
+    try:
+        req = SimulationRequest.model_validate(body)
+    except ValidationError as e:
+        raise HTTPException(422, "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()))
+    key = hashlib.sha1(json.dumps(req.model_dump(exclude={"name"}), sort_keys=True).encode()).hexdigest()[:16]
+    job = JOBS.find(key)
+    cached = job is not None and job.status == "done"
+    if job is None:
+        job = JOBS.submit("bbox", build_bbox_scenario(req), bbox=bbox, river=req.river.name if req.river else None,
+                          key=key)
+    deadline = time.monotonic() + CONFIG.sync_timeout_s
+    while job.status not in ("done", "failed"):
+        if time.monotonic() > deadline:
+            raise HTTPException(504, dict(message="simulation still running: send the same request again to keep "
+                                                  "waiting, or poll url", id=job.id, url=f"/api/simulations/{job.id}",
+                                          status=job.status, stage=job.stage, progress=job.progress))
+        await asyncio.sleep(0.5)
+    if job.status == "failed":
+        raise HTTPException(422, f"simulation failed: {job.error}")
+    fc = _zone(json.loads((JOBS.folder(job.id) / job.extent).read_text()), 0.0)
+    fc["simulation"] = dict(id=job.id, url=f"/api/simulations/{job.id}", bbox=bbox, requested_bbox=view.bbox,
+                            cached=cached, inflow=inflow, summary=job.summary, hazards_url=f"/api/hazards?job={job.id}")
+    return JSONResponse(fc, media_type="application/geo+json")
+
+
+@app.get("/api/hazards")
+def hazards(job: str | None = None, min_depth_m: float = 0.5):
+    """Danger zones for routing: where the latest finished simulation (or ?job=<id>) has water at least min_depth_m
+    deep (default 0.5 m: impassable on foot and by car), as GeoJSON polygons. Empty before the first simulation."""
+    j = JOBS.get(job) if job else JOBS.latest_done()
+    if job and (j is None or j.status != "done"):
+        raise HTTPException(404, "unknown or unfinished job")
+    fc = dict(type="FeatureCollection", features=[])
+    if j is not None and j.extent and (JOBS.folder(j.id) / j.extent).is_file():
+        fc = _zone(json.loads((JOBS.folder(j.id) / j.extent).read_text()), min_depth_m)
+        fc["simulation"] = dict(id=j.id, url=f"/api/simulations/{j.id}", min_depth_m=min_depth_m)
+    return JSONResponse(fc, media_type="application/geo+json")
 
 
 # ---------------------------------------------------------------------------------------------- emulator

@@ -5,7 +5,7 @@ server; requests only choose a region (or draw a rectangle, see "bbox") and send
 
 "bbox" settings: limits and defaults for rectangles drawn on the map, where the server fetches the data itself
 (flood_backend.acquire): max_side_km, min_side_km, area [W, S, E, N], cache_dir, dgm1_index, dgm1_tile_dirs, dx_min, max_cells,
-roughness (channel n), defaults (simulation).
+roughness (channel n), defaults (simulation; inflow = used by POST /api/simulation when the client sends none).
 """
 from __future__ import annotations
 
@@ -73,6 +73,7 @@ class Config:
     backend: str = "auto"
     source: Path = field(default=DEFAULT_CONFIG)
     bbox: BboxConfig = field(default_factory=BboxConfig)
+    sync_timeout_s: float = 280.0           # POST /api/simulation waits at most this long (proxies cut at ~300 s)
 
 
 def _bbox_config(d, base):
@@ -99,4 +100,4 @@ def load_config(path=DEFAULT_CONFIG):
     results = Path(d.get("results_dir", "results"))
     results = results if results.is_absolute() else base / results
     return Config(regions, results, d.get("keep_jobs", 50), d.get("max_duration_h", 48.0), d.get("backend", "auto"),
-                  path, _bbox_config(d.get("bbox", {}), base))
+                  path, _bbox_config(d.get("bbox", {}), base), float(d.get("sync_timeout_s", 280.0)))

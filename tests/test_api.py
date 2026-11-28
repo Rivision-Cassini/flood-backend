@@ -87,16 +87,14 @@ def test_bbox_rejects_bad_requests():
     assert r.status_code == 422 and "outside" in r.json()["detail"]
 
 
-def test_bbox_job(monkeypatch):
-    """bbox job end to end with the data step replaced by the floodplain test raster (no downloads)."""
-    import json
+def fake_acquire(calls):
+    """Replacement for the data step: the floodplain test raster for any rectangle (no downloads)."""
     from pathlib import Path
     import numpy as np
     import flood_backend.acquire as acq
     data = Path(__file__).resolve().parents[2] / "flood-modeling" / "data" / "test_rasters"
-    calls = []
 
-    def fake_acquire(bbox, folder, river=None, settings=None, progress=None):
+    def acquire(bbox, folder, river=None, settings=None, progress=None):
         calls.append((bbox, river))
         Path(folder).mkdir(parents=True, exist_ok=True)
         progress(0.5, "terrain")
@@ -105,8 +103,16 @@ def test_bbox_job(monkeypatch):
         acq._write_region(Path(folder) / "region.geojson", bbox, line, info)
         return dict(dem=str(data / "02_floodplain.tif"), river=str(data / "02_river_mask.npy"), landcover=None,
                     info=info)
+    return acquire
 
-    monkeypatch.setattr(acq, "acquire", fake_acquire)
+
+def test_bbox_job(monkeypatch):
+    """bbox job end to end with the data step replaced by the floodplain test raster (no downloads)."""
+    import json
+    import flood_backend.acquire as acq
+    from flood_backend.app import JOBS
+    calls = []
+    monkeypatch.setattr(acq, "acquire", fake_acquire(calls))
     r = client.post("/api/simulations", json={
         "bbox": AHR_BOX, "river": {"name": "Ahr"}, "inflow": INFLOW, "roughness": {"scale": 1.2},
         "simulation": {"duration_h": 2, "output_every_min": 30}, "polygons": {"thresholds_m": [0.1, 0.5]}})
@@ -124,8 +130,74 @@ def test_bbox_job(monkeypatch):
     assert [f["properties"]["kind"] for f in region["features"]] == ["area", "river"]
     ext = client.get(job["extent_url"]).json()
     assert ext["features"] and {f["properties"]["min_depth_m"] for f in ext["features"]} == {0.1, 0.5}
-    meta = json.loads((Path(acq.__file__).parents[1] / "results" / jid / "job.json").read_text())
+    meta = json.loads((JOBS.dir / jid / "job.json").read_text())
     assert meta["scenario"]["roughness"]["scale"] == 1.2 and meta["scenario"]["terrain"]["dem"].endswith(".tif")
+
+
+def test_fit_bbox():
+    from flood_backend.acquire import bbox_size_km
+    from flood_backend.app import CONFIG, fit_bbox
+    big, centre = [6.5, 50.3, 7.5, 50.8], [7.1, 50.55]                 # zoomed out: 71 x 55 km
+    b = fit_bbox(big, centre)
+    assert max(bbox_size_km(b)) <= CONFIG.bbox.max_side_km and b[0] < centre[0] < b[2] and b[1] < centre[1] < b[3]
+    assert abs((b[0] + b[2]) / 2 - centre[0]) < 1e-4                    # cut around the map centre
+    assert fit_bbox(AHR_BOX) == AHR_BOX                                 # allowed size: unchanged
+    tiny = fit_bbox([7.1, 50.55, 7.101, 50.551])                        # 70 x 110 m
+    assert min(bbox_size_km(tiny)) >= CONFIG.bbox.min_side_km
+
+
+VIEW = {"bbox": [6.5, 50.3, 7.5, 50.8], "center": [7.1, 50.55], "zoom": 10,
+        "simulation": {"duration_h": 2, "output_every_min": 30}}
+
+
+def test_view_simulation_and_hazards(monkeypatch):
+    """The frontend's button: map section in, flood GeoJSON out (waits for the job), cached on repeat; the deep
+    water of the latest simulation is served as routing hazards."""
+    import flood_backend.acquire as acq
+    from flood_backend.app import CONFIG
+    calls = []
+    monkeypatch.setattr(acq, "acquire", fake_acquire(calls))
+    monkeypatch.setitem(CONFIG.bbox.defaults, "inflow", INFLOW)          # default inflow (the request has none)
+
+    r = client.post("/api/simulation", json=VIEW)
+    assert r.status_code == 200, r.text
+    fc = r.json()
+    assert fc["type"] == "FeatureCollection" and fc["features"]
+    assert {f["properties"]["min_depth_m"] for f in fc["features"]} == {0.1}
+    sim = fc["simulation"]
+    assert sim["bbox"] != VIEW["bbox"] and sim["inflow"] == INFLOW and not sim["cached"]
+    assert calls == [(sim["bbox"], None)]
+
+    again = client.post("/api/simulation", json=VIEW).json()             # same request: answered from the job
+    assert again["simulation"]["cached"] and again["simulation"]["id"] == sim["id"] and len(calls) == 1
+
+    hz = client.get("/api/hazards").json()
+    assert hz["simulation"]["id"] == sim["id"] and hz["features"]
+    assert {f["properties"]["min_depth_m"] for f in hz["features"]} == {0.5}
+    assert client.get(f"/api/hazards?job={sim['id']}&min_depth_m=0.1").json()["features"][0]["properties"][
+        "min_depth_m"] == 0.1
+    assert client.get("/api/hazards?job=nojob").status_code == 404
+
+
+def test_view_simulation_timeout_and_errors(monkeypatch):
+    import flood_backend.acquire as acq
+    from flood_backend.app import CONFIG
+    calls = []
+    monkeypatch.setattr(acq, "acquire", fake_acquire(calls))
+    monkeypatch.setitem(CONFIG.bbox.defaults, "inflow", INFLOW)
+    view = dict(VIEW, simulation={"duration_h": 1.5, "output_every_min": 30})   # not cached by the test above
+    monkeypatch.setattr(CONFIG, "sync_timeout_s", 0.0)
+    r = client.post("/api/simulation", json=view)
+    assert r.status_code == 504 and r.json()["detail"]["url"].startswith("/api/simulations/")
+    jid = r.json()["detail"]["id"]
+    monkeypatch.setattr(CONFIG, "sync_timeout_s", 280.0)
+    r = client.post("/api/simulation", json=view)                       # same request: waits for that job
+    assert r.status_code == 200 and r.json()["simulation"]["id"] == jid and len(calls) == 1
+
+    assert client.post("/api/simulation", json={"bbox": [7.25, 50.5, 7.0, 50.57]}).status_code == 422  # W > E
+    monkeypatch.delitem(CONFIG.bbox.defaults, "inflow")
+    r = client.post("/api/simulation", json={"bbox": AHR_BOX})
+    assert r.status_code == 422 and "inflow" in r.json()["detail"]
 
 
 if __name__ == "__main__":
