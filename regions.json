@@ -1,0 +1,43 @@
+{
+  "results_dir": "results",
+  "keep_jobs": 50,
+  "max_duration_h": 48,
+  "backend": "auto",
+  "regions": {
+    "floodplain_test": {
+      "name": "Floodplain test raster (synthetic)",
+      "terrain": {
+        "dem": "../flood-modeling/data/test_rasters/02_floodplain.tif",
+        "river": "../flood-modeling/data/test_rasters/02_river_mask.npy"
+      },
+      "roughness": {"value": 0.04, "channel": 0.03},
+      "defaults": {
+        "inflow": {"hydrograph": {"q_peak_m3s": 600, "q_base_m3s": 60, "t_peak_h": 2.5, "width_h": 1.0}},
+        "simulation": {"duration_h": 7, "output_every_min": 15}
+      },
+      "emulator": {
+        "model": "../flood-modeling/models/emulator_floodplain_20m.joblib",
+        "grid": "../flood-modeling/data/test_rasters/02_floodplain.tif",
+        "coarsen": 2
+      }
+    },
+    "ahr": {
+      "name": "Ahr valley, Altenahr to Sinzig (July 2021 flood)",
+      "terrain": {
+        "dem": "../flood-modeling/data/ahr/ahr_dgm1_20m.tif",
+        "river": "../flood-modeling/data/ahr/ahr_river.geojson",
+        "channel_depth_m": 1.0
+      },
+      "roughness": {"landcover": "../flood-modeling/data/ahr/ahr_worldcover_10m.tif", "channel": 0.035},
+      "defaults": {
+        "inflow": {"hydrograph": {"q_peak_m3s": 950, "q_base_m3s": 20, "t_peak_h": 8, "width_h": 3}},
+        "simulation": {"duration_h": 20, "output_every_min": 15}
+      },
+      "emulator": {
+        "model": "../flood-modeling/models/emulator_ahr_20m.joblib",
+        "grid": "../flood-modeling/data/ahr/ahr_dgm1_20m.tif",
+        "coarsen": 1
+      }
+    }
+  }
+}

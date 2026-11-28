@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flood-backend"
+version = "0.1.0"
+description = "HTTP API around the flood model (flood_modeling): simulation jobs, emulator maps, PNG overlays"
+readme = "README.md"
+requires-python = ">=3.10"
+# flood-modeling is installed from its own folder: pip install -e ../flood-modeling[dev]
+dependencies = ["fastapi>=0.110", "uvicorn>=0.29", "numpy>=1.24", "rasterio>=1.3", "matplotlib>=3.7"]
+
+[project.optional-dependencies]
+test = ["httpx>=0.27", "pytest>=8"]
+
+[tool.setuptools]
+packages = ["flood_backend"]
