@@ -1,6 +1,6 @@
 # flood-backend
 
-HTTP API around the flood model [`flood_modeling`](../flood-modeling). The server keeps the prepared region
+HTTP API around the flood model [`flood_modeling`](https://github.com/Rivision-Cassini/flood-modeling). The server keeps the prepared region
 data (terrain, river, land cover) and the trained emulators; clients only send scenario parameters.
 
 - **Simulation jobs**: a request becomes a flood_modeling scenario, runs in a background worker (one at a time,
