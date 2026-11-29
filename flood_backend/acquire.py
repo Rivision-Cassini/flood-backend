@@ -120,20 +120,43 @@ def _osm_rivers(bbox, cache):
 
 
 def fetch_roads(bbox, settings: AcquireSettings | None = None):
-    """Roads for cars in bbox (W, S, E, N) from OpenStreetMap, cached per (rounded) area. List of dicts
-    {id, coords [[lon, lat], ...], name, ref, highway} (see flood_data.osm.fetch_roads)."""
+    """Roads for cars in bbox (W, S, E, N) from OpenStreetMap. List of dicts {id, coords [[lon, lat], ...], name,
+    ref, highway, bridge, tunnel} (see flood_data.osm.fetch_roads). Cached: an area fetched once (e.g. a whole
+    region, see warm_roads) also serves every smaller box inside it, so the map does not wait for OpenStreetMap."""
     from flood_data import osm
     settings = settings or AcquireSettings()
+    folder = Path(settings.cache_dir) / "osm_roads"
+    index_f = folder / "index.json"
+    index = json.loads(index_f.read_text()) if index_f.exists() else {}
     w, s, e, n = bbox
+    for name, (aw, as_, ae, an) in index.items():                     # a cached area that contains the box
+        if aw <= w and as_ <= s and e <= ae and n <= an and (folder / name).exists():
+            roads = json.loads((folder / name).read_text())
+            return [r for r in roads if _touches(r["coords"], bbox)]
     area = (math.floor(w * 50) / 50, math.floor(s * 50) / 50, math.ceil(e * 50) / 50, math.ceil(n * 50) / 50)
-    key = json.dumps(dict(area=area, v=2))                     # v2: with bridge/tunnel flags
-    f = Path(settings.cache_dir) / "osm_roads" / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".json")
-    if f.exists():
-        return json.loads(f.read_text())
+    name = hashlib.sha1(json.dumps(dict(area=area, v=2)).encode()).hexdigest()[:16] + ".json"
     roads = osm.fetch_roads(area)
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(roads))
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(json.dumps(roads))
+    with _LOCK:
+        index = json.loads(index_f.read_text()) if index_f.exists() else {}
+        index[name] = list(area)
+        index_f.write_text(json.dumps(index))
     return roads
+
+
+def warm_roads(bbox, settings: AcquireSettings | None = None):
+    """Fetch and cache the roads of a whole region once (e.g. at server start), so later boxes inside it are
+    answered from the cache. Returns the number of roads, or an error message."""
+    try:
+        return len(fetch_roads(bbox, settings))
+    except Exception as e:  # noqa: BLE001 - OpenStreetMap busy: the next request tries again
+        return f"{type(e).__name__}: {e}"
+
+
+def _touches(coords, bbox, pad=0.002):
+    w, s, e, n = bbox
+    return any(w - pad <= x <= e + pad and s - pad <= y <= n + pad for x, y in coords)
 
 
 def _dgm1_rlp(bbox, out_path, dx, settings: AcquireSettings, progress):

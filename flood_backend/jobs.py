@@ -40,6 +40,7 @@ class Job:
     roads: str | None = None                         # flooded roads (GeoJSON, WGS84), relative to the job folder
     roads_summary: dict | None = None                # flooded_km, impassable_km, impassable_roads, ...
     roads_error: str | None = None                   # roads could not be fetched (the flood result is still fine)
+    method: str = "simulation"                       # "simulation" or "emulator"
 
     def public(self):
         d = asdict(self)
@@ -71,6 +72,28 @@ class JobManager:
             self.jobs[job.id] = job
         self._save(job)
         self.pool.submit(self._run, job)
+        self._cleanup()
+        return job
+
+    def add_finished(self, region, key, bbox, method, build):
+        """Store a result computed right away (e.g. by the emulator, in milliseconds) as a job, so it has the same
+        URLs as a simulation (files, roads, hazards). build(folder) writes the files and returns a dict with job
+        fields (summary, extent, frames, bounds, roads, roads_summary, roads_error)."""
+        job = Job(id=uuid.uuid4().hex[:12], region=region, scenario={}, bbox=bbox, key=key, method=method,
+                  status="running", started=time.time())
+        with self.lock:
+            self.jobs[job.id] = job
+        folder = self.folder(job.id)
+        (folder / "ui").mkdir(parents=True, exist_ok=True)
+        try:
+            for k, v in build(folder).items():
+                setattr(job, k, v)
+            job.status, job.progress = "done", 1.0
+        except Exception as e:  # noqa: BLE001
+            job.status, job.error = "failed", f"{type(e).__name__}: {e}"
+            (folder / "error.txt").write_text(traceback.format_exc())
+        job.finished = time.time()
+        self._save(job)
         self._cleanup()
         return job
 
@@ -165,7 +188,9 @@ class JobManager:
             (out / "ui" / "roads.geojson").write_text(json.dumps(fc))
             job.roads, job.roads_summary = "ui/roads.geojson", fc["properties"]
             job.summary = dict(job.summary or {}, flooded_roads_km=fc["properties"]["flooded_km"],
-                               impassable_roads_km=fc["properties"]["impassable_km"])
+                               impassable_roads_km=fc["properties"]["impassable_km"],
+                               cut_off_roads_km=fc["properties"]["cut_off_km"],
+                               cut_off_areas=len(fc["properties"]["cut_off_areas"]))
         except Exception as e:  # noqa: BLE001 - roads are an extra, never fail the flood result for them
             job.roads_error = f"{type(e).__name__}: {e}"
 

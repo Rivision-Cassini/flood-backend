@@ -27,7 +27,10 @@ def fake_roads():
     across = [[w + (e - w) * 0.5, so + (n - so) * f] for f in (0.02, 0.5, 0.98)]
     edge = [[w + (e - w) * f, n - (n - so) * 0.01] for f in (0.1, 0.9)]
     return [dict(id=1, coords=across, name="Valley road", ref="B 1", highway="primary"),
-            dict(id=2, coords=edge, name="Ridge road", highway="residential")]
+            dict(id=2, coords=edge, name="Ridge road", highway="residential"),
+            # bridge over the valley, leaving the area on both ends: dry and reachable -> never in the result
+            dict(id=3, coords=[[w - 0.01, so + (n - so) * 0.5], [e + 0.01, so + (n - so) * 0.5]], name="Viaduct",
+                 highway="motorway", bridge=True)]
 
 
 @pytest.fixture
@@ -98,6 +101,8 @@ def test_simulation_job(jobs):
     assert meta["scenario"]["setup"]["modifications"][0]["label"] == "wall"
     roads = client.get(job["roads_url"]).json()                          # flooded roads: only the valley road
     assert roads["features"] and {f["properties"]["name"] for f in roads["features"]} == {"Valley road"}
+    assert {f["properties"]["kind"] for f in roads["features"]} <= {"impassable", "wet", "cut_off"}
+    assert "cut_off_km" in roads["properties"] and "cut_off_areas" in roads["properties"]
     p = roads["features"][0]["properties"]
     assert p["max_depth_m"] > 0.1 and p["length_m"] > 0 and p["flooded_from_min"] >= 0 and "impassable" in p
     assert roads["properties"]["flooded_km"] > 0 and job["summary"]["flooded_roads_km"] > 0
@@ -179,8 +184,37 @@ def test_fit_bbox():
     assert min(bbox_size_km(tiny)) >= CONFIG.bbox.min_side_km
 
 
-VIEW = {"bbox": [6.5, 50.3, 7.5, 50.8], "center": [7.1, 50.55], "zoom": 10,
+VIEW = {"bbox": [6.5, 50.3, 7.5, 50.8], "center": [7.1, 50.55], "zoom": 10, "mode": "simulation",
         "simulation": {"duration_h": 2, "output_every_min": 30}}
+
+
+def test_view_emulator(monkeypatch, jobs):
+    """A map section inside the Ahr region with slider values in the training range is answered by the emulator
+    at once (no data download, no simulation), with the same answer format and links as a simulation."""
+    import flood_backend.acquire as acq
+    calls = []
+    monkeypatch.setattr(acq, "acquire", fake_acquire(calls))
+    body = {"bbox": [7.06, 50.525, 7.16, 50.56], "center": [7.11, 50.5425], "zoom": 14,
+            "inflow": {"hydrograph": {"q_peak_m3s": 950, "q_base_m3s": 20, "t_peak_h": 8, "width_h": 3}},
+            "roughness": {"scale": 1.0}}
+    t0 = time.time()
+    r = client.post("/api/viewport", json=body)
+    assert r.status_code == 200, r.text
+    fc = r.json()
+    sim = fc["simulation"]
+    assert sim["method"] == "emulator" and not calls and time.time() - t0 < 20
+    assert fc["features"] and sim["summary"]["flooded_km2"] > 0.5 and sim["summary"]["in_domain"]
+    job = client.get(sim["url"]).json()
+    assert job["method"] == "emulator" and job["frames"][0]["label"] == "maximum"
+    assert client.get(job["frames"][0]["url"]).content[:4] == b"\x89PNG"
+    assert client.get(sim["roads_url"]).json()["type"] == "FeatureCollection"
+    assert client.get(sim["hazards_url"]).json()["type"] == "FeatureCollection"
+    again = client.post("/api/viewport", json=body).json()["simulation"]
+    assert again["cached"] and again["id"] == sim["id"]
+    # outside the training range (wave width 0.5 h): mode "emulator" still answers but says so (auto would simulate)
+    body["inflow"]["hydrograph"]["width_h"] = 0.5
+    out = client.post("/api/viewport", json=dict(body, mode="emulator")).json()["simulation"]
+    assert out["method"] == "emulator" and not out["summary"]["in_domain"]
 
 
 def test_view_simulation_and_hazards(monkeypatch, jobs):
@@ -216,6 +250,8 @@ def test_view_simulation_and_hazards(monkeypatch, jobs):
     assert client.get("/api/roads").json()["simulation"]["id"] == sim["id"]     # latest simulation
     imp = client.get("/api/roads?impassable_only=true").json()
     assert all(f["properties"]["impassable"] for f in imp["features"])
+    sel = client.get("/api/roads?kind=wet,cut_off").json()
+    assert all(f["properties"]["kind"] in ("wet", "cut_off") for f in sel["features"])
 
 
 def test_view_simulation_timeout_and_errors(monkeypatch, jobs):

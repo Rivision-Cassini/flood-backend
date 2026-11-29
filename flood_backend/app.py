@@ -37,6 +37,24 @@ JOBS = JobManager(CONFIG.results_dir, keep=CONFIG.keep_jobs, acquire_settings=CO
 app = FastAPI(title="Flood simulation API", version="0.1.0")
 
 
+@app.on_event("startup")
+def _warm_road_cache():
+    """Roads of every region with an emulator into the cache, in the background: the instant emulator answers then
+    never wait for OpenStreetMap."""
+    import threading
+    from .acquire import warm_roads
+
+    def run():
+        for rid, r in CONFIG.regions.items():
+            if r.available and r.emulator_available:
+                try:
+                    (south, west), (north, east) = _emulator(rid)[1].bounds
+                    warm_roads([west, south, east, north], CONFIG.bbox.acquire)
+                except Exception:  # noqa: BLE001
+                    pass
+    threading.Thread(target=run, daemon=True).start()
+
+
 # ---------------------------------------------------------------------------------------------- request model
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -295,6 +313,9 @@ class ViewRequest(BaseModel):
     roughness: Roughness | None = None
     simulation: Settings | None = None
     name: str | None = None
+    # "auto": emulator (instant) where a region with a trained emulator covers the map centre and the parameters
+    # lie in its training range, otherwise the full simulation; "emulator" / "simulation" force one of them
+    mode: Literal["auto", "emulator", "simulation"] = "auto"
 
 
 def fit_bbox(bbox, center=None):
@@ -349,6 +370,13 @@ async def simulate_view(view: ViewRequest):
         req = SimulationRequest.model_validate(body)
     except ValidationError as e:
         raise HTTPException(422, "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()))
+    if view.mode != "simulation":
+        job, cached = _emulator_view(view, req, bbox)
+        if job is not None:
+            return _view_answer(job, bbox, view, cached, inflow)
+        if view.mode == "emulator":
+            raise HTTPException(422, "no emulator for this map section or these parameters (outside the trained "
+                                     "region or range); use mode auto or simulation")
     key = hashlib.sha1(json.dumps(req.model_dump(exclude={"name"}), sort_keys=True).encode()).hexdigest()[:16]
     job = JOBS.find(key)
     cached = job is not None and job.status == "done"
@@ -364,12 +392,123 @@ async def simulate_view(view: ViewRequest):
         await asyncio.sleep(0.5)
     if job.status == "failed":
         raise HTTPException(422, f"simulation failed: {job.error}")
+    return _view_answer(job, bbox, view, cached, inflow)
+
+
+def _view_answer(job, bbox, view, cached, inflow):
     fc = _zone(json.loads((JOBS.folder(job.id) / job.extent).read_text()), 0.0)
-    fc["simulation"] = dict(id=job.id, url=f"/api/simulations/{job.id}", bbox=bbox, requested_bbox=view.bbox,
-                            cached=cached, inflow=inflow, summary=job.summary, hazards_url=f"/api/hazards?job={job.id}",
+    fc["simulation"] = dict(id=job.id, url=f"/api/simulations/{job.id}", method=job.method, bbox=bbox,
+                            requested_bbox=view.bbox, cached=cached, inflow=inflow, summary=job.summary,
+                            hazards_url=f"/api/hazards?job={job.id}",
                             roads_url=f"/api/roads?job={job.id}" if job.roads else None, roads_summary=job.roads_summary,
                             roads_error=job.roads_error)
     return JSONResponse(fc, media_type="application/geo+json")
+
+
+# ---------------------------------------------------------------------------------------------- emulator for the map
+def _emulator_region(bbox):
+    """Region with a trained emulator whose area contains the centre of bbox, or None."""
+    w, s, e, n = bbox
+    cx, cy = (w + e) / 2, (s + n) / 2
+    for rid, r in CONFIG.regions.items():
+        if not (r.available and r.emulator_available):
+            continue
+        (south, west), (north, east) = _emulator(rid)[1].bounds
+        if west <= cx <= east and south <= cy <= north:
+            return rid
+    return None
+
+
+def _emulator_params(req, em):
+    """Request -> emulator parameters (q_peak, width_h, n_scale), or None if the request cannot be emulated."""
+    h = req.inflow.hydrograph if req.inflow else None
+    if h is None:                                              # time series inflow: only the simulation
+        return None
+    from flood_modeling.scenario import HYDROGRAPH_DEFAULTS
+    vals = dict(q_peak=h.q_peak_m3s * req.inflow.scale, width_h=h.width_h or HYDROGRAPH_DEFAULTS["width_h"],
+                n_scale=req.roughness.scale if req.roughness else 1.0)
+    if req.modifications or any(n not in vals for n in em.names):
+        return None                                            # terrain changes or other parameters: simulate
+    return [float(vals[n]) for n in em.names]
+
+
+def _emulator_view(view, req, bbox):
+    """(job, cached) answered by the emulator, or (None, False) if it cannot answer this request."""
+    rid = _emulator_region(bbox)
+    if rid is None:
+        return None, False
+    em, ov = _emulator(rid)
+    x = _emulator_params(req, em)
+    if x is None:
+        return None, False
+    key = hashlib.sha1(json.dumps(dict(emulator=rid, x=[round(v, 4) for v in x], bbox=bbox)).encode()).hexdigest()[:16]
+    job = JOBS.find(key)
+    if job is not None and job.status == "done":
+        return job, True
+    t0 = time.perf_counter()
+    depth, unc = em.predict(np.array(x), return_uncertainty=True)
+    if not unc["in_domain"] and view.mode != "emulator":
+        return None, False                                     # outside the training range: simulate instead
+    job = JOBS.add_finished(rid, key, bbox, "emulator",
+                            lambda folder: _write_emulator_result(folder, rid, em, ov, depth, unc, x, bbox, t0))
+    return (job, False) if job.status == "done" else (None, False)
+
+
+def _write_emulator_result(folder, rid, em, ov, depth, unc, x, bbox, t0):
+    from rasterio.warp import transform_bounds
+    from flood_modeling.extent import extent_geojson
+    from flood_modeling.roads import flooded_roads
+    from .acquire import fetch_roads
+    T, crs = ov.src
+    ny, nx = depth.shape
+    dx = abs(T.a)
+    left, bottom, right, top = transform_bounds("EPSG:4326", crs, *bbox, densify_pts=21)
+    xc = T.c + (np.arange(nx) + 0.5) * T.a
+    yc = T.f + (np.arange(ny) + 0.5) * T.e
+    view = ((yc >= bottom) & (yc <= top))[:, None] & ((xc >= left) & (xc <= right))[None, :]
+    d = np.where(view, np.nan_to_num(depth), 0.0)              # the map section only
+    params = dict(zip(em.names, x))
+    fc = extent_geojson(d, T, crs, thresholds=[0.1, 0.5], properties=dict(region=rid, method="emulator", **params))
+    (folder / "ui" / "flood_extent.geojson").write_text(json.dumps(fc))
+    ov.png(d, path=folder / "max_depth.png")
+    out = dict(extent="ui/flood_extent.geojson", bounds=ov.bounds,
+               frames=[dict(t_min=None, label="maximum", image="max_depth.png")])
+    try:                                                       # roads of the whole region (network), shown in the view
+        (south, west), (north, east) = ov.bounds
+        rf = flooded_roads(fetch_roads([west, south, east, north], CONFIG.bbox.acquire), np.nan_to_num(depth), T, crs,
+                           properties=dict(region=rid, method="emulator"))
+        rf = _roads_in_view(rf, bbox)
+        (folder / "ui" / "roads.geojson").write_text(json.dumps(rf))
+        out.update(roads="ui/roads.geojson", roads_summary=rf["properties"])
+    except Exception as e:  # noqa: BLE001 - roads are an extra
+        out["roads_error"] = f"{type(e).__name__}: {e}"
+    wet = d > 0.1
+    out["summary"] = dict(name=f"Emulator {rid}", method="emulator", parameters=params,
+                          flooded_km2=round(float(wet.sum() * dx * dx / 1e6), 3),
+                          max_depth_m=round(float(d.max()), 2), in_domain=bool(unc["in_domain"]),
+                          max_sigma_m=round(float(np.max(np.where(view, unc["sigma"], 0))), 3),
+                          runtime_s=round(time.perf_counter() - t0, 2), backend="emulator")
+    if out.get("roads_summary"):
+        rs = out["roads_summary"]
+        out["summary"].update(flooded_roads_km=rs["flooded_km"], impassable_roads_km=rs["impassable_km"],
+                              cut_off_roads_km=rs["cut_off_km"], cut_off_areas=len(rs["cut_off_areas"]))
+    return out
+
+
+def _roads_in_view(fc, bbox, pad=0.002):
+    """Keep the road pieces that touch bbox and recompute the summary for them."""
+    w, s, e, n = bbox
+    inside = lambda c: w - pad <= c[0] <= e + pad and s - pad <= c[1] <= n + pad  # noqa: E731
+    feats = [f for f in fc["features"] if any(inside(c) for c in f["geometry"]["coordinates"])]
+    km = lambda fs: round(sum(f["properties"]["length_m"] for f in fs) / 1000, 2)  # noqa: E731
+    fl = [f for f in feats if f["properties"]["kind"] != "cut_off"]
+    p = dict(fc["properties"], flooded_km=km(fl), impassable_km=km([f for f in fl if f["properties"]["impassable"]]),
+             cut_off_km=km([f for f in feats if f["properties"]["kind"] == "cut_off"]),
+             cut_off_areas=[a for a in fc["properties"]["cut_off_areas"] if inside(a["center"])],
+             impassable_roads=sorted({f["properties"].get("ref") or f["properties"].get("name") for f in fl
+                                      if f["properties"]["impassable"]
+                                      and (f["properties"].get("ref") or f["properties"].get("name"))}))
+    return dict(type="FeatureCollection", features=feats, properties=p)
 
 
 @app.get("/api/hazards")
@@ -387,10 +526,12 @@ def hazards(job: str | None = None, min_depth_m: float = 0.5):
 
 
 @app.get("/api/roads")
-def roads(job: str | None = None, impassable_only: bool = False):
-    """Flooded roads of the latest finished simulation (or ?job=<id>) as GeoJSON lines (WGS84): OSM roads cut to
-    the parts in water, with name, ref, highway, max_depth_m, impassable (>= 0.3 m), flooded_from_min,
-    impassable_from_min. impassable_only=true keeps only the impassable parts. Empty before the first simulation."""
+def roads(job: str | None = None, impassable_only: bool = False, kind: str | None = None):
+    """Flooded and cut-off roads of the latest finished simulation (or ?job=<id>) as GeoJSON lines (WGS84).
+    Feature property kind: "impassable" (water >= 0.3 m), "wet" (flooded, shallower) or "cut_off" (dry, but every
+    way out is flooded); plus name, ref, highway, max_depth_m, flooded_from_min, impassable_from_min.
+    kind=impassable,cut_off keeps only these kinds; impassable_only=true = kind=impassable.
+    Empty before the first simulation."""
     j = JOBS.get(job) if job else max((x for x in JOBS.jobs.values() if x.status == "done" and x.roads),
                                       key=lambda x: x.finished or x.created, default=None)
     if job and (j is None or j.status != "done"):
@@ -400,8 +541,11 @@ def roads(job: str | None = None, impassable_only: bool = False):
     fc = dict(type="FeatureCollection", features=[])
     if j is not None:
         fc = json.loads((JOBS.folder(j.id) / j.roads).read_text())
-        if impassable_only:
-            fc["features"] = [f for f in fc["features"] if f["properties"].get("impassable")]
+        kinds = {"impassable"} if impassable_only else ({k.strip() for k in kind.split(",")} if kind else None)
+        if kinds:
+            fc["features"] = [f for f in fc["features"]
+                              if f["properties"].get("kind", "impassable" if f["properties"].get("impassable")
+                                                     else "wet") in kinds]
         fc["simulation"] = dict(id=j.id, url=f"/api/simulations/{j.id}")
     return JSONResponse(fc, media_type="application/geo+json")
 
